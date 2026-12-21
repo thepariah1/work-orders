@@ -151,7 +151,13 @@
 </header>
 
 <main>
-  <section id="listView"><div class="list" id="list"></div>
+  <section id="listView">
+    <div id="tplPrompt" class="settings hidden" style="margin:0 0 12px;border-color:var(--accent)">
+      <h3>First, load the blank service ticket</h3>
+      <p>Pick the blank service ticket PDF you were given with this app. You only have to do this once on this phone.</p>
+      <div class="btns"><label class="btn primary" for="tplInput">Choose blank ticket PDF</label><button id="tplCancel">Cancel</button></div>
+    </div>
+    <div class="list" id="list"></div>
     <div class="settings" id="settings"></div></section>
   <section id="jobView" class="hidden">
     <p class="hint" id="hint"></p>
@@ -159,6 +165,8 @@
   </section>
 </main>
 
+<input id="tplInput" type="file" accept=".pdf,application/pdf" hidden>
+<input id="restoreInput" type="file" hidden>
 <div id="sigPad" class="hidden" role="dialog" aria-label="Customer signature">
   <div class="sigTop">
     <b>Customer signature</b>
@@ -324,10 +332,8 @@ async function backupAll() {
   try { localStorage.setItem("lastBackup", String(Date.now())); } catch {}
   status(`Backed up ${jobs.length} jobs`); renderSettings();
 }
-async function restoreAll() {
-  const f = await new Promise(res => { const i = Object.assign(document.createElement("input"), { type: "file", accept: ".json,application/json" });
-                                        i.onchange = () => res(i.files[0] || null); i.click(); });
-  if (!f) return;
+$("restoreInput").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) restoreAll(f); };
+async function restoreAll(f) {
   let data; try { data = JSON.parse(await f.text()); } catch { alert("That isn't a Work Orders backup file."); return; }
   if (data.app !== "workorder-filler" || !Array.isArray(data.jobs)) { alert("That isn't a Work Orders backup file."); return; }
   let added = 0, updated = 0, kept = 0;
@@ -350,10 +356,10 @@ async function renderSettings() {
   box.innerHTML = `<h3>This phone</h3>
     <p>${n} job${n === 1 ? "" : "s"} saved on this device${usage}. Nothing is sent anywhere.</p>
     <p>Last backup: ${last ? new Date(last).toLocaleString() : "never"}. Back up regularly: if this phone is lost or its website data is cleared, unbacked-up jobs are gone.</p>
-    <div class="btns"><button id="bkBtn" class="primary">Back up all jobs</button><button id="rsBtn">Restore from backup</button></div>
+    <div class="btns"><button id="bkBtn" class="primary">Back up all jobs</button><label class="btn" for="restoreInput" id="rsBtn">Restore from backup</label></div>
     <p>Blank service ticket: ${tpl ? "loaded ✓" : "not loaded yet"}</p>
-    <div class="btns"><button id="tplBtn">${tpl ? "Replace blank ticket" : "Load blank ticket"}</button></div>`;
-  $("bkBtn").onclick = backupAll; $("rsBtn").onclick = restoreAll; $("tplBtn").onclick = loadTemplate;
+    <div class="btns"><label class="btn" for="tplInput" id="tplBtn">${tpl ? "Replace blank ticket" : "Load blank ticket"}</label></div>`;
+  $("bkBtn").onclick = backupAll;
 }
 
 async function showList() {
@@ -453,25 +459,26 @@ $("tabInstall").onclick = () => setKind("install");
 $("tabService").onclick = () => setKind("ticket");
 // The blank service ticket is loaded once from a copy you were given, and kept on this device.
 async function ticketTemplate() { const b = await dbGet("settings", "ticketTemplate"); return b ? new Uint8Array(b).buffer.slice(0) : null; }
-function pickFile() {
-  return new Promise(res => {
-    const i = Object.assign(document.createElement("input"), { type: "file", accept: ".pdf,application/pdf" });
-    i.onchange = () => res(i.files[0] || null); i.click();
-  });
-}
-async function ensureTemplate() {
+// iPhone only opens a file picker straight from a tap, so the pickers are real <input>s opened by <label> buttons.
+let pending = null;   // what to carry on with once the blank ticket is loaded: {files} or {newTicket:true}
+async function ensureTemplate(next) {
   if (await ticketTemplate()) return true;
-  if (!confirm("First, load the blank service ticket PDF (the one you were given with this app). You only have to do this once.")) return false;
-  return loadTemplate();
+  pending = next || null;
+  $("tplPrompt").classList.remove("hidden"); $("tplPrompt").scrollIntoView({ block: "start", behavior: "smooth" });
+  status("Load the blank service ticket first");
+  return false;
 }
-async function loadTemplate() {
-  const f = await pickFile(); if (!f) return false;
+$("tplCancel").onclick = () => { pending = null; $("tplPrompt").classList.add("hidden"); status(""); };
+$("tplInput").onchange = async e => {
+  const f = e.target.files[0]; e.target.value = ""; if (!f) return;
   const b = new Uint8Array(await f.arrayBuffer());
-  if (String.fromCharCode(...b.slice(0, 4)) !== "%PDF") { alert("That file isn't a PDF."); return false; }
+  if (String.fromCharCode(...b.slice(0, 4)) !== "%PDF") { alert("That file isn't a PDF."); return; }
   await dbPut("settings", "ticketTemplate", b.buffer.slice(0));
-  status("Blank service ticket saved"); if (!jobId) renderSettings();
-  return true;
-}
+  $("tplPrompt").classList.add("hidden"); status("Blank service ticket saved"); renderSettings();
+  const p = pending; pending = null;
+  if (p && p.files) uploadService(p.files);
+  else if (p && p.newTicket) openJob(await createTicket());
+};
 async function createTicket(values = {}) {
   const tpl = await ticketTemplate(); if (!tpl) throw new Error("No blank service ticket loaded yet");
   const v = { date: today(), ...values };
@@ -654,7 +661,7 @@ async function uploadServiceAsInstall(files) {
 $("fileSvcInstall").onchange = e => { uploadServiceAsInstall([...e.target.files]); e.target.value = ""; };
 
 async function uploadService(files) {
-  if (!(await ensureTemplate())) return;
+  if (!(await ensureTemplate({ files }))) return;
   kind = "ticket"; try { localStorage.setItem("tab", kind); } catch {}
   let made = [];
   for (const f of files) {
@@ -669,7 +676,7 @@ async function uploadService(files) {
   else { await showList(); if (made.length) status(`${made.length} tickets made`); }
 }
 $("fileService").onchange = e => { uploadService([...e.target.files]); e.target.value = ""; };
-$("newTicket").onclick = async () => { if (await ensureTemplate()) openJob(await createTicket()); };
+$("newTicket").onclick = async () => { if (await ensureTemplate({ newTicket: true })) openJob(await createTicket()); };
 $("file").onchange = e => { upload([...e.target.files]); e.target.value = ""; };
 document.addEventListener("dragover", e => { e.preventDefault(); if (!jobId) document.body.classList.add("drop"); });
 document.addEventListener("dragleave", e => { if (!e.relatedTarget) document.body.classList.remove("drop"); });
