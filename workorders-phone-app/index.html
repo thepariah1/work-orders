@@ -124,7 +124,7 @@
     <span class="tabs"><button id="tabInstall" class="on">Install Paperwork</button><button id="tabService">Service Calls</button></span>
     <label class="btn primary">Upload Install<input id="file" type="file" accept=".pdf,application/pdf" multiple hidden></label>
     <label class="btn primary">Upload Service<input id="fileService" type="file" accept=".pdf,application/pdf" multiple hidden></label>
-    <label class="btn" title="Turn a Service Work Order or assignment email into an install form">Make Install Form<input id="fileSvcInstall" type="file" accept=".pdf,application/pdf" multiple hidden></label>
+    <label class="btn" title="Turn a Service Work Order, assignment email or Job sheet into an install form">Make Install Form<input id="fileSvcInstall" type="file" accept=".pdf,application/pdf" multiple hidden></label>
     <button class="hidden" id="newTicket">Blank ticket</button>
     <button id="selectBtn">Select</button>
   </span>
@@ -379,7 +379,7 @@ async function showList() {
   const list = $("list"); list.innerHTML = "";
   if (!jobs.length) list.innerHTML = kind === "install"
     ? `<div class="empty">No install paperwork yet.<br>Tap <b>Upload PDF</b> or drag a PDF onto this page.</div>`
-    : `<div class="empty">No service tickets yet.<br>Tap <b>Upload Service</b> and pick the day's Service Work Order PDF.</div>`;
+    : `<div class="empty">No service tickets yet.<br>Tap <b>Upload Service</b> and pick a Service Work Order, assignment email or Job sheet PDF.</div>`;
   for (const j of jobs) {
     const el = document.createElement("div"); el.className = "job";
     el.innerHTML = kind === "install"
@@ -495,9 +495,10 @@ async function createTicket(values = {}) {
 // ---------------- Reading Service Work Order PDFs (text PDFs, read on this device) ----------------
 async function readServiceOrders(bytes) {
   const pdf = await pdfjsLib.getDocument({ data: bytes, ...PDF_OPTS }).promise;
-  const lines = [];
+  const lines = [], sheets = [];
   for (let p = 1; p <= pdf.numPages; p++) {
     const tc = await (await pdf.getPage(p)).getTextContent();
+    const sheet = readJobSheet(tc.items); if (sheet) { sheets.push(sheet); continue; }
     const its = tc.items.filter(i => i.str.trim()).map(i => ({ x: i.transform[4], y: i.transform[5], s: i.str.trim() })).sort((a, b) => b.y - a.y || a.x - b.x);
     const pageLines = [];
     for (const it of its) {
@@ -506,7 +507,7 @@ async function readServiceOrders(bytes) {
     }
     pageLines.sort((a, b) => b.y - a.y).forEach(l => { l.items.sort((a, b) => a.x - b.x); lines.push(l.items.map(i => i.s)); });
   }
-  if (lines.some(L => /^Site Information:?$/.test(L.join(" ").trim()))) return readAssignmentEmails(lines);
+  if (lines.some(L => /^Site Information:?$/.test(L.join(" ").trim()))) return [...sheets, ...readAssignmentEmails(lines)];
   const LABELS = new Set(["Customer", "Customer#", "Site", "Site#", "CS#", "Address", "Site Phone", "Requested By", "Phone", "Service Plan",
                           "Warranty Status", "System Type", "Panel Location", "Job Request", "Estimated Hours", "Commitment"]);
   const calls = []; let cur = null, section = null;
@@ -530,7 +531,7 @@ async function readServiceOrders(bytes) {
     for (let k = 0; k < L.length; k++) if (LABELS.has(L[k]) && L[k + 1] && !LABELS.has(L[k + 1])) cur[L[k]] = L[k + 1];
     if (L[0] === "Address" && lines[i + 1] && lines[i + 1].length === 1) cur.cityLine = lines[i + 1][0];
   }
-  return calls.map(c => {
+  return [...sheets, ...calls.map(c => {
     const csz = (c.cityLine || "").match(/^(.*?),\s*([A-Za-z]{2})\s+(\d{5}(?:-\d{4})?)$/);
     const commit = (c.Commitment || "").match(/(\d{1,2}\/\d{1,2}\/\d{4})/);
     // Reason = the Comment, minus the dispatch chat lines ("per br chat …") and repeats
@@ -544,7 +545,56 @@ async function readServiceOrders(bytes) {
                      siteNo: c["Site#"], site: c.Site, address: c.Address, cityLine: c.cityLine, sitePhone: c["Site Phone"],
                      plan: c["Service Plan"], warranty: c["Warranty Status"], system: c["System Type"],
                      assignDate: c.assignDT || c.assignDate, tech: c.rawTech || c.tech } };
-  });
+  })];
+}
+// Style 3: the one-page "Job" sheet ("Job #: … Status: Assigned", with Work Performed and signature lines at the bottom).
+// Read by position on the page, because the site block and the notes have no label on each line. Returns null for any other page.
+function readJobSheet(items) {
+  // join pieces of the same word or phrase ("26121" + "0000")
+  const its = [];
+  for (const i of items.filter(i => i.str.trim()).map(i => ({ x: i.transform[4], y: i.transform[5], w: i.width, f: i.fontName, s: i.str.trim() }))
+                      .sort((a, b) => b.y - a.y || a.x - b.x)) {
+    const L = its.find(o => { const gap = i.x - (o.x + o.w); return Math.abs(o.y - i.y) <= 1 && gap > -1 && gap < (o.f === i.f ? 3.5 : 1); });
+    if (L) { L.s += (i.x - (L.x + L.w) > 1 ? " " : "") + i.s; L.w = i.x + i.w - L.x; } else its.push(i);
+  }
+  const LABEL = /^(Job #|Status|Create Date|Site|Dealer|Cross Street|Ph|Active Date|Panel ID|Alt ID|Install Date|Description|Job Request|Requested By|Notes|Warranty|Service Contract|Add-on|Lease|Other|Service Person|Needs Further Action|Appointment Date|Start Time|End Time|Date Arrived|Time Arrived|Time Left|Work Performed):|^System Type\b/;
+  // the notes can contain anything, so labels printed above them are looked up from the top and those below from the bottom
+  const top = n => its.find(i => i.s.startsWith(n)), low = n => its.findLast(i => i.s.startsWith(n));
+  const jobL = top("Job #:"), siteL = top("Site:"), sysL = top("System Type"), notesL = top("Notes:"), warL = low("Warranty:"), workL = low("Work Performed:");
+  if (!jobL || !siteL || !sysL || !notesL || !warL || !workL) return null;
+  const tidy = t => t.replace(/\s*:\s*(?=\d)/g, ":").replace(/\s+/g, " ").trim();
+  const val = (lab, n) => {   // what is printed to the right of a label, up to the next label
+    if (!lab) return "";
+    const out = [lab.s.slice(n.length)];
+    for (const i of its.filter(i => i !== lab && i.x > lab.x && Math.abs(i.y - lab.y) <= 4).sort((a, b) => a.x - b.x)) { if (LABEL.test(i.s)) break; out.push(i.s); }
+    return tidy(out.join(" "));
+  };
+  const T = n => val(top(n), n), B = n => val(low(n), n);
+  const rows = list => {   // text lines, top to bottom
+    const R = [];
+    for (const i of list) { const l = R.find(l => Math.abs(l.y - i.y) <= 2.5); if (l) l.items.push(i); else R.push({ y: i.y, items: [i] }); }
+    return R.sort((a, b) => b.y - a.y).map(l => l.items.sort((a, b) => a.x - b.x).map(i => i.s).join(" ").replace(/\s+/g, " ").trim());
+  };
+  // Under "Site:": name, street line(s), "CITY, ST 12345", all left of the Dealer column
+  const dealerX = (top("Dealer:") || { x: 282 }).x;
+  const site = rows(its.filter(i => i.y < siteL.y - 5 && i.y > sysL.y + 5 && i.x < dealerX - 5));
+  const cszRe = /^(.*?),\s*([A-Za-z]{2})\s+(\d{5}(?:-\d{4})?)$/, cszI = site.findIndex(t => cszRe.test(t));
+  const csz = cszI >= 0 ? site[cszI].match(cszRe) : null, upper = cszI >= 0 ? site.slice(0, cszI) : site;
+  const st = Math.max(1, upper.findIndex((t, i) => i > 0 && /^\d/.test(t)));   // a long name can take two lines; the street starts with its number
+  const customer = upper.slice(0, st).join(" "), address = upper.slice(st).join(" ");
+  // Notes run from beside the label down to the Warranty line
+  const jrL = top("Job Request:"), notesTop = jrL ? jrL.y - 5 : notesL.y + 5;
+  const notes = rows(its.filter(i => i !== notesL && i.y < notesTop && i.y > warL.y + 5 && i.x > notesL.x + 20));
+  const first = notesL.s.slice(6).trim(); if (first) notes.unshift(first);
+  const jobRequest = T("Job Request:"), date = (B("Appointment Date:").match(/\d{1,2}\/\d{1,2}\/\d{4}/) || [""])[0];
+  const start = B("Start Time:"), end = B("End Time:"), tech = B("Service Person:").replace(/^\d+-/, "");
+  const job = T("Job #:"), cs = T("Site:");
+  return { date: date || today(), customer, cs, address, city: csz ? csz[1] : "", state: csz ? csz[2].toUpperCase() : "", zip: csz ? csz[3] : "", job, custno: "",
+           reason: notes.filter(t => !/^per (br|branch)\b/i.test(t)).join(" ") || jobRequest,
+           tech: tech.toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase()),
+           info: { job, cs, site: customer, address, cityLine: csz ? site[cszI] : "", sitePhone: T("Ph:"), system: T("System Type"),
+                   requestedBy: T("Requested By:"), jobRequest, comment: notes.join(" "), tech,
+                   commitment: [date, [start, end].filter(Boolean).join("-")].filter(Boolean).join(" ") } };
 }
 // Style 2: the "Vector Security Job … Assigned" email saved as PDF. One or more emails per PDF.
 function readAssignmentEmails(lines) {
@@ -649,7 +699,7 @@ async function uploadServiceAsInstall(files) {
     status(`Reading ${f.name}…`);
     try {
       const calls = await readServiceOrders(new Uint8Array(await f.arrayBuffer()));
-      if (!calls.length) { alert(`Couldn't find any service calls in ${f.name}. Is it a Service Work Order or assignment email PDF?`); continue; }
+      if (!calls.length) { alert(`Couldn't find any service calls in ${f.name}. Is it a Service Work Order, assignment email or Job sheet PDF?`); continue; }
       for (const c of calls) {
         status(`Making install form for Job ${c.job}…`);
         const { bytes, fields, layout } = await makeInstallPdf(c.info || {});
@@ -673,7 +723,7 @@ async function uploadService(files) {
     status(`Reading ${f.name}…`);
     try {
       const calls = await readServiceOrders(new Uint8Array(await f.arrayBuffer()));
-      if (!calls.length) { alert(`Couldn't find any service calls in ${f.name}. Is it a Service Work Order PDF?`); continue; }
+      if (!calls.length) { alert(`Couldn't find any service calls in ${f.name}. Is it a Service Work Order, assignment email or Job sheet PDF?`); continue; }
       for (const c of calls) { status(`Making ticket for Job ${c.job}…`); made.push(await createTicket(c)); }
     } catch (e) { alert(`Couldn't read ${f.name}: ${e.message}`); }
   }
