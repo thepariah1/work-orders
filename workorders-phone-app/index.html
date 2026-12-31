@@ -167,6 +167,10 @@
 
 <input id="tplInput" type="file" accept=".pdf,application/pdf" hidden>
 <input id="restoreInput" type="file" hidden>
+<div id="shareReady" class="hidden" role="dialog" aria-label="File ready" style="position:fixed;inset:0;z-index:100;background:#0008;display:flex;align-items:center;justify-content:center;padding:20px">
+  <div class="settings" style="margin:0;max-width:340px"><h3>Your file is ready</h3>
+    <div class="btns"><button id="shareGo" class="primary">Save or share</button><button id="shareCancel">Cancel</button></div></div>
+</div>
 <div id="sigPad" class="hidden" role="dialog" aria-label="Customer signature">
   <div class="sigTop">
     <b>Customer signature</b>
@@ -426,7 +430,7 @@ async function exportSelected(asZip) {
   // keep the order shown on screen
   const ids = [...document.querySelectorAll(".job")].map(c => c.dataset.id).filter(id => selected.has(id));
   if (!ids.length) { alert("Tap the tickets you want first."); return; }
-  const built = [];
+  const built = []; let ok;
   for (let k = 0; k < ids.length; k++) {
     status(`Building ${k + 1} of ${ids.length}…`);
     try { built.push(await buildSaved(ids[k])); } catch (e) { alert(`Couldn't build one of them: ${e.message}`); }
@@ -440,16 +444,17 @@ async function exportSelected(asZip) {
       while (used.has(nm)) nm = `${safeName(b.name)} (${i++}) - filled.pdf`;
       used.add(nm); files.push({ name: nm, data: new Uint8Array(await b.blob.arrayBuffer()) });
     }
-    saveBlob(makeZip(files), `${label} ${stamp}.zip`);
+    ok = await deliver(makeZip(files), `${label} ${stamp}.zip`);
   } else {
     const { PDFDocument } = PDFLib, outDoc = await PDFDocument.create();
     for (const b of built) {
       const src = await PDFDocument.load(new Uint8Array(await b.blob.arrayBuffer()));
       (await outDoc.copyPages(src, src.getPageIndices())).forEach(p => outDoc.addPage(p));
     }
-    saveBlob(new Blob([await outDoc.save()], { type: "application/pdf" }), `${label} ${stamp}.pdf`);
+    ok = await deliver(new Blob([await outDoc.save()], { type: "application/pdf" }), `${label} ${stamp}.pdf`);
   }
-  status(`Downloaded ${built.length}`); setSelecting(false);
+  if (!ok) { status("Not saved or shared"); return; }   // keep the selection so they can try again
+  status(`Saved ${built.length}`); setSelecting(false);
 }
 $("selOne").onclick = () => exportSelected(false);
 $("selZip").onclick = () => exportSelected(true);
@@ -1264,6 +1269,32 @@ function saveBlob(blob, name) {
   Object.assign(document.createElement("a"), { href: url, download: name }).click();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
+// On iPhone/iPad a "download" opens Safari's preview, and sharing from there puts the page's blob: link in the email.
+// So there we open the share sheet ourselves with only the file in it ("Save to Files" is in the same sheet).
+const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const canShareFile = f => { try { return IOS && !!navigator.canShare && navigator.canShare({ files: [f] }); } catch { return false; } };
+if (canShareFile(new File(["x"], "x.pdf", { type: "application/pdf" }))) {
+  $("exportPdf").textContent = "Save / Share PDF"; $("selOne").textContent = "Save / Share as one PDF"; $("selZip").textContent = "Save / Share as zip";
+}
+// Resolves true once the file was saved or shared, false if the share sheet was closed without doing either.
+async function deliver(blob, name) {
+  const file = new File([blob], name, { type: blob.type });
+  if (!canShareFile(file)) { saveBlob(blob, name); return true; }
+  for (;;) {
+    try { await navigator.share({ files: [file] }); return true; }
+    catch (e) {
+      if (e.name === "AbortError" || e.name === "InvalidStateError") return false;   // closed, or a sheet is already open
+      if (e.name !== "NotAllowedError") { saveBlob(blob, name); return true; }
+    }
+    // Building took too long for iOS to still count the first tap, so ask for a fresh one.
+    const go = await new Promise(res => {
+      $("shareReady").classList.remove("hidden");
+      $("shareGo").onclick = () => res(true); $("shareCancel").onclick = () => res(false);
+    });
+    $("shareReady").classList.add("hidden");
+    if (!go) return false;
+  }
+}
 // Word-wrap text into lines of the given widths (first line can be shorter); keeps your own line breaks.
 function wrapText(text, font, size, widths) {
   const out = [], W = i => widths[Math.min(i, widths.length - 1)];
@@ -1286,9 +1317,10 @@ function wrapText(text, font, size, widths) {
 }
 $("exportPdf").onclick = async () => {
   status("Building PDF…");
-  const url = URL.createObjectURL(await buildPdf()); sigDownloaded = true;
-  Object.assign(document.createElement("a"), { href: url, download: `${safeName(job.name)} - filled.pdf` }).click();
-  setTimeout(() => URL.revokeObjectURL(url), 60000); status("Saved");
+  const sig = signature, name = `${safeName(job.name)} - filled.pdf`;
+  const ok = await deliver(await buildPdf(), name);
+  if (ok && signature === sig) sigDownloaded = true;
+  status(ok ? "Saved" : "Not saved or shared");
 };
 $("printPdf").onclick = async () => {
   const win = window.open("", "_blank");   // open first so pop-up blockers allow it
